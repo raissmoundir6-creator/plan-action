@@ -3195,7 +3195,7 @@ const FRENCH_HOLIDAYS = new Set([
 
 let sbClient = null; // renommé : la librairie CDN crée déjà une globale « supabase »
 let USE_SUPABASE = false;
-let state = { boards: [], actions: [], projects: [], tasks: [], activity: [], comments: [], kpis: [], kpi_values: [], a3: [], otd_values: [], sqcdp_values: [], baselines: [], imp_historique: [] };
+let state = { boards: [], actions: [], projects: [], tasks: [], activity: [], comments: [], kpis: [], kpi_values: [], a3: [], otd_values: [], sqcdp_values: [], baselines: [], imp_historique: [], otd_moteurs: [] };
 let route = { view:'home', boardId:null, sub:'liste' }; // sub: liste|kanban (actions) / gantt|kanban|dash (projet)
 let ui = {
   pxPerDay: 34, userName:'', drawer:{kind:null,id:null,tab:'infos'},
@@ -3224,7 +3224,7 @@ function initials(name){ return (name||'?').trim().split(/\s+/).map(w=>w[0]).joi
 
 /* ============ STOCKAGE ============ */
 function uid(){ return 'id-'+Math.random().toString(36).slice(2,10)+Date.now().toString(36); }
-const TABLES = ['boards','actions','projects','tasks','activity','comments','kpis','kpi_values','a3','otd_values','sqcdp_values','baselines','imp_historique'];
+const TABLES = ['boards','actions','projects','tasks','activity','comments','kpis','kpi_values','a3','otd_values','sqcdp_values','baselines','imp_historique','otd_moteurs'];
 
 async function init(){
   try{
@@ -3294,7 +3294,10 @@ async function loadAll(){
       toutLire('sqcdp_values', 'jour'),
       toutLire('baselines', 'ts'),
       toutLire('imp_historique', 'ts'),
+      toutLire('otd_moteurs', 'date_demande'),
     ]);
+    const erMo = (res[TABLES.indexOf('otd_moteurs')]||{}).error;
+    moErreur = erMo && ['42P01','PGRST205'].includes(erMo.code) ? erMo.message : null;
     /* une table en erreur (réseau coupé, table absente) garde son contenu :
        un rechargement raté ne doit jamais effacer ce qui est à l'écran */
     TABLES.forEach((t,i)=>{ if(res[i] && !res[i].error && Array.isArray(res[i].data)) state[t] = res[i].data; });
@@ -7465,6 +7468,7 @@ async function deleteBoard(ev, id){
     state.sqcdp_values = state.sqcdp_values.filter(x=>x.board_id!==id);
     state.baselines = state.baselines.filter(x=>x.board_id!==id);
     state.imp_historique = state.imp_historique.filter(x=>x.board_id!==id);
+    state.otd_moteurs = state.otd_moteurs.filter(x=>x.board_id!==id);
   }
   await dbDelete('boards', id); // côté Supabase : les clés étrangères cascadent
   await logActivity('a supprimé le plan', '« '+b.nom+' »', '', null);
@@ -9188,6 +9192,9 @@ function openOtdConfig(){
           ${[5,6,7].map(n=>`<option value="${n}" ${((b.config&&b.config.jours)||5)===n?'selected':''}>${n} jours</option>`).join('')}
         </select>
       </div>
+      <div class="field"><label>Suivi des moteurs dans la vue Mois</label>
+        <select id="otd-moteurs"><option value="1">Affiché</option><option value="0" ${moActif(b)?'':'selected'}>Masqué</option></select>
+      </div>
     </div>
     <div class="modal-foot">
       <button class="btn ghost" onclick="closeModal()">Annuler</button>
@@ -9234,7 +9241,7 @@ async function saveOtdConfig(){
     })(),
   })).filter(a=>a.nom);
   const jours = parseInt(document.getElementById('otd-jours').value,10)||5;
-  await dbUpdate('boards', b.id, {config:{...(b.config||{}), activites, jours}});
+  await dbUpdate('boards', b.id, {config:{...(b.config||{}), activites, jours, moteurs:document.getElementById('otd-moteurs').value!=='0'}});
   await logActivity('a configuré les activités de', '« '+b.nom+' »', activites.length+' activité(s)', b.id);
   closeModal(); renderMain(); showToast('Activités enregistrées');
 }
@@ -9555,7 +9562,7 @@ function renderOtdMois(b, acts){
         <tr><th class="sq-title" colspan="${cols.length+2}">SUIVI KPI SQDCP — ${libMois} <em>·</em> ${jours.length} jours ouvrés</th></tr>
         <tr><th class="sq-h1">KPI</th><th class="sq-h2">Détail</th>${thJours}</tr>
       </thead>
-      <tbody>${corps}</tbody>
+      <tbody>${corps}${moLignesMois(b, cols)}</tbody>
     </table>
     <div class="sq-legend">
       <span><i style="background:#c6efce"></i>100 %</span>
@@ -10782,8 +10789,10 @@ function impCopier(){
 function impExportCSV(){
   const r = ui.impResultat;
   if(!r || !r.export.length){ showToast('Rien à exporter'); return; }
-  telechargerTexte(r.export.join('\r\n'), 'A_IMPORTER_'+horodatage()+'.csv');
-  showToast('CSV téléchargé · '+r.export.length+' ligne(s)');
+  /* v17.17 : en-tête "LTA" en ligne 1, attendu par l'appli de destination
+     (sinon elle prend la 1re LTA pour un nom de colonne et l'ignore) */
+  telechargerTexte(['LTA'].concat(r.export).join('\r\n'), 'A_IMPORTER_'+horodatage()+'.csv');
+  showToast('CSV téléchargé · '+r.export.length+' LTA (+ en-tête)');
 }
 function exportHistoCSV(){
   const b = currentBoard();
@@ -10954,6 +10963,334 @@ async function saveImpConfig(){
 }
 </script>
 
+<style>
+/* ====== MOTEURS (v17.18) ====== */
+.mo-act{cursor:pointer}
+.mo-act u{display:block;text-decoration:none;font-size:10px;font-weight:700;color:#1f5fbf;margin-top:2px}
+.mo-act:hover u{text-decoration:underline}
+.sq-cell.mo-vide{background:#fafbfc}
+.sq-cell.mo-enc{text-align:center}
+.modal:has(.mo-corps){width:min(1020px,94vw) !important;max-width:none}
+.mo-corps{overflow-x:auto}
+.mo-chip{font-size:11px;font-weight:700;color:var(--muted);background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:3px 11px;white-space:nowrap}
+.mo-chip b{color:var(--txt);font-family:var(--mono);font-size:12.5px;margin-left:4px}
+.mo-sn{width:100%;border-collapse:collapse}
+.mo-sn th{font-size:10.5px;font-weight:700;color:var(--muted);text-align:left;padding:8px 10px;background:var(--panel-2);border-bottom:1px solid var(--line);white-space:nowrap}
+.mo-sn td{font-size:12px;padding:9px 10px;border-bottom:1px solid var(--line-soft);vertical-align:middle}
+.mo-sn th:first-child,.mo-sn td:first-child{padding-left:20px}
+.mo-sn tbody tr[onclick]{cursor:pointer}
+.mo-sn tbody tr[onclick]:hover{background:var(--panel-2)}
+.mo-sn .sn{font-family:var(--mono);font-weight:700}
+.mo-sn .d,.mo-h .d{font-family:var(--mono);font-size:11.5px;color:var(--muted)}
+.mo-sn .mo-sep td{background:var(--panel-2);font-size:11px;font-weight:700;color:var(--muted)}
+.mo-rien{padding:26px;text-align:center;color:var(--muted);font-size:12.5px}
+.mo-st{display:inline-block;font-size:11px;font-weight:700;border-radius:12px;padding:3px 10px;white-space:nowrap}
+.mo-g{color:var(--green);background:var(--green-soft)}
+.mo-r{color:var(--red);background:var(--red-soft)}
+.mo-o{color:var(--orange);background:var(--orange-soft)}
+.mo-n{color:var(--muted);background:var(--panel-2)}
+.mo-rel{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;background:var(--green-soft);border-radius:10px;padding:11px 14px;margin:2px 0 16px;font-size:12.5px;line-height:1.45}
+.mo-rel>b{font-family:var(--mono);font-size:26px;line-height:1;color:var(--green)}
+.mo-rel.ko{background:var(--red-soft)}
+.mo-rel.ko>b{color:var(--red)}
+.mo-h{display:flex;gap:12px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line-soft);font-size:12.5px}
+.mo-h .d{width:74px;flex:none}
+.mo-h .p{margin-left:auto;color:var(--muted-2);font-size:11.5px}
+.mo-h button{border:0;background:none;color:var(--muted-2);cursor:pointer;font-size:12px;padding:2px 5px}
+.mo-h button:hover{color:var(--red)}
+.mo-aj{display:flex;gap:8px;margin-top:12px;margin-bottom:0;align-items:center}
+.mo-aj select{flex:1;min-width:0}
+.mo-aj input[type=date]{width:150px;flex:none}
+.mo-info{background:var(--orange-soft);color:var(--orange);font-size:12px;font-weight:600;padding:10px 20px}
+body.lecture .mo-edit{display:none !important}
+</style>
+<script>
+/* ============================================================
+   MOTEURS (v17.18) : emballage pour pièce, emballage client, déballage
+   Une fiche par SN ; l'encours, l'OTD, le premier coup et les relances
+   sont toujours recalculés depuis les fiches, jamais saisis.
+   - terminé   = la dernière action est « Emballé » ou « Déballé »
+   - encours   = demandé et pas terminé, en fin de journée
+   - OTD       = moteurs dont la date limite tombe dans la période ;
+                 pas terminé à la date limite = en retard
+   - relance   = emballage demandé alors que le listing est manquant
+                 ou erroné ; premier coup = aucune relance
+   ============================================================ */
+const MO_OBJ = 95;
+const MO_ACTS = [
+  {key:'emb_piece',  nom:'Emballage moteur pour pièce', court:'Emb. moteur pièce',  teinte:'#d9eef2', client:false,
+   actions:['Listing réclamé','Listing reçu','Emballage commencé','Emballage arrêté','Emballé']},
+  {key:'emb_client', nom:'Emballage moteur client',     court:'Emb. moteur client', teinte:'#e8e3f5', client:true,
+   actions:['Listing réclamé','Listing reçu','Emballage commencé','Emballage arrêté','Emballé']},
+  {key:'deballage',  nom:'Déballage moteur',            court:'Déballage moteur',   teinte:'#fdebd9', client:false,
+   actions:['Déballage commencé','Déballage arrêté','Déballé']},
+];
+const MO_FIN = ['Emballé','Déballé'];
+const MO_RELANCES = ['Listing manquant','Listing erroné'];
+let moErreur = null;      /* renseigné par loadAll si la table n'existe pas */
+let moFicheCtx = null;    /* fiche ouverte, pas encore enregistrée */
+let moVoirFinis = false;
+
+function moActif(b){ return !(b && b.config && b.config.moteurs===false); }
+function moDef(key){ return MO_ACTS.find(a=>a.key===key) || MO_ACTS[0]; }
+function moAuj(){ return fmtDate(todayMid()); }
+function moDe(boardId, act){ return (state.otd_moteurs||[]).filter(m=>m.board_id===boardId && m.activite===act); }
+function moHisto(m){
+  const h = Array.isArray(m.historique) ? m.historique : [];
+  return h.slice().sort((x,y)=> x.date<y.date?-1 : x.date>y.date?1 : ((x.ts||'')<(y.ts||'')?-1:1));
+}
+function moDerniere(m){
+  const h = moHisto(m);
+  return h.length ? h[h.length-1] : {date:m.date_demande, action:'Demande reçue'};
+}
+function moFin(m){ const d = moDerniere(m); return MO_FIN.includes(d.action) ? d.date : null; }
+function moRelances(m){ return moHisto(m).filter(x=>MO_RELANCES.includes(x.action)); }
+function moStatut(m){
+  const f = moFin(m), l = m.date_limite;
+  if(f) return !l ? {c:'mo-n', t:'Terminé'} : (f<=l ? {c:'mo-g', t:'À l’heure'} : {c:'mo-r', t:'Terminé en retard'});
+  if(l && l<moAuj()) return {c:'mo-r', t:'En retard'};
+  return {c:'mo-o', t:'En cours'};
+}
+/* encours en fin de journée ; vide pour un jour à venir ou avant la toute première demande */
+function moEncours(liste, jour){
+  if(jour>moAuj()) return null;
+  const recus = liste.filter(m=>m.date_demande && m.date_demande<=jour);
+  if(!recus.length) return null;
+  return recus.filter(m=>{ const f = moFin(m); return !f || f>jour; }).length;
+}
+function moOtd(liste, du, au){
+  const auj = moAuj();
+  const dus = liste.filter(m=>m.date_limite && m.date_limite>=du && m.date_limite<=au && (moFin(m) || m.date_limite<auj));
+  if(!dus.length) return null;
+  return Math.round(dus.filter(m=>{ const f = moFin(m); return f && f<=m.date_limite; }).length/dus.length*1000)/10;
+}
+/* La semaine compte du lundi au dimanche, même à cheval sur deux mois */
+function moPeriode(c){
+  if(c.type==='semaine'){ const l = lundiDe(c.jours[0]); return [fmtDate(l), fmtDate(addDays(l,6))]; }
+  const j = c.jours[0];
+  return [fmtDate(new Date(j.getFullYear(), j.getMonth(), 1)), fmtDate(new Date(j.getFullYear(), j.getMonth()+1, 0))];
+}
+function moEncoursCol(liste, c){
+  if(c.type==='jour') return moEncours(liste, fmtDate(c.d));
+  const js = c.jours.map(fmtDate).filter(j=>j<=moAuj());
+  return js.length ? moEncours(liste, js[js.length-1]) : null;
+}
+
+/* ---------- Lignes de la vue Mois ---------- */
+function moLignesMois(b, cols){
+  if(!moActif(b)) return '';
+  return MO_ACTS.map(A=>{
+    const liste = moDe(b.id, A.key);
+    const enc = cols.map(c=>{
+      const v = moEncoursCol(liste, c);
+      if(c.type==='jour') return `<td class="sq-cell mo-enc">${v==null?'':v}</td>`;
+      return `<td class="sq-cell sq-agg sq-qagg ${c.type==='semaine'?'sq-wk':'sq-mo'}" title="Dernier encours connu">${v==null?'—':v}</td>`;
+    }).join('');
+    const pct = cols.map(c=>{
+      if(c.type==='jour') return '<td class="sq-cell mo-vide"></td>';
+      const p = moPeriode(c), v = moOtd(liste, p[0], p[1]), f = sqFill(v, MO_OBJ);
+      return `<td class="sq-cell sq-agg ${c.type==='semaine'?'sq-wk':'sq-mo'}" style="background:${f.bg};color:${f.c}">${sqTxt(v)}</td>`;
+    }).join('');
+    return `<tr><td class="sq-act mo-act" rowspan="2" style="background:${A.teinte}" onclick="moListe('${A.key}')" title="Voir et saisir les moteurs"><span>${A.court}</span><u>Voir les SN ›</u></td>
+      <td class="sq-detail" style="${sqLabelStyle({kind:'qte'})}">Encours moteurs</td>${enc}</tr>
+      <tr class="sq-globrow"><td class="sq-detail" style="${sqLabelStyle({kind:'pct'})}">% OTD semaine</td>${pct}</tr>`;
+  }).join('');
+}
+
+/* ---------- Liste des SN ---------- */
+function moOuvrirModal(html){
+  const mc = document.getElementById('modal-content');
+  mc.classList.add('modal-large');
+  mc.innerHTML = html;
+  document.getElementById('modal-overlay').classList.add('show');
+}
+function moListe(act, garder){
+  const b = currentBoard(); if(!b) return;
+  if(!garder) moVoirFinis = false;
+  moFicheCtx = null;
+  const A = moDef(act), liste = moDe(b.id, A.key);
+  const [y,mo] = otdMoisCourant().split('-').map(Number);
+  const du = fmtDate(new Date(y,mo-1,1)), au = fmtDate(new Date(y,mo,0));
+  const lib = new Date(y,mo-1,1).toLocaleDateString('fr-FR',{month:'long',year:'numeric'});
+  const cours = liste.filter(m=>!moFin(m)).sort((p,q)=>(p.date_limite||'9999')<(q.date_limite||'9999')?-1:1);
+  const finis = liste.filter(m=>{ const f = moFin(m); return f && f>=du && f<=au; }).sort((p,q)=>moFin(p)>moFin(q)?-1:1);
+  /* moteurs suivis pendant le mois affiché */
+  const duMois = liste.filter(m=>m.date_demande && m.date_demande<=au && (!moFin(m) || moFin(m)>=du));
+  const ok = duMois.filter(m=>!moRelances(m).length).length;
+  const rel = liste.reduce((n,m)=>n+moRelances(m).filter(r=>r.date>=du && r.date<=au).length, 0);
+  const ligne = m=>{
+    const d = moDerniere(m), s = moStatut(m), r = moRelances(m);
+    return `<tr onclick="moFiche('${escAttr(m.id)}')"><td class="sn">${escapeHtml(m.sn)}</td><td>${escapeHtml(m.service||'')}</td>
+      <td class="d">${m.date_demande?fmtFR(m.date_demande):''}</td><td class="d">${m.date_limite?fmtFR(m.date_limite):'à fournir'}</td>
+      <td>${escapeHtml(d.action)} <span class="d">${d.date?fmtFR(d.date):''}</span></td>
+      ${A.client?`<td>${r.length?'<span class="mo-st mo-r">Non</span>':'<span class="mo-st mo-g">Oui</span>'}</td><td><b style="font-family:var(--mono);font-size:14px;color:${r.length?'var(--red)':'var(--muted-2)'}">${r.length}</b></td>`:''}
+      <td><span class="mo-st ${s.c}">${s.t}</span></td></tr>`;
+  };
+  const nc = A.client ? 8 : 6;
+  moOuvrirModal(`<div class="modal-head" style="display:flex;flex-wrap:wrap;align-items:center;gap:10px">${A.nom}
+      <span class="mo-chip">Encours<b>${cours.length}</b></span>
+      ${A.client?`<span class="mo-chip" title="Moteurs suivis en ${escAttr(lib)} et emballés sans problème de listing">Premier coup<b>${ok}/${duMois.length}</b></span><span class="mo-chip" title="Relances enregistrées en ${escAttr(lib)}">Relances listing<b>${rel}</b></span>`:''}
+      <span style="flex:1"></span><button class="btn small primary mo-edit" onclick="moFiche(null,'${A.key}')">＋ Nouveau moteur</button></div>
+    ${moErreur?'<div class="mo-info">La table des moteurs n’existe pas encore dans Supabase : passe le script SQL v17.18, puis recharge la page.</div>':''}
+    <div class="modal-body mo-corps" style="padding:0">
+      ${cours.length || (moVoirFinis && finis.length) ? `<table class="mo-sn"><thead><tr><th>SN moteur</th><th>Service</th><th>Demande</th><th>Date limite</th><th>Dernière action</th>${A.client?'<th>Premier coup</th><th>Relances</th>':''}<th>Statut</th></tr></thead><tbody>
+        ${cours.map(ligne).join('') || `<tr><td colspan="${nc}" style="color:var(--muted)">Aucun moteur en cours.</td></tr>`}
+        ${moVoirFinis && finis.length ? `<tr class="mo-sep"><td colspan="${nc}">Terminés en ${escapeHtml(lib)}</td></tr>`+finis.map(ligne).join('') : ''}
+      </tbody></table>` : '<div class="mo-rien">Aucun moteur en cours. Ajoute le premier avec « Nouveau moteur ».</div>'}
+    </div>
+    <div class="modal-foot">${finis.length?`<button class="btn small" onclick="moVoirFinis=!moVoirFinis;moListe('${A.key}',true)">${moVoirFinis?'Masquer les terminés':'Voir les terminés de '+escapeHtml(lib)+' ('+finis.length+')'}</button>`:''}
+      <span style="flex:1"></span><button class="btn" onclick="closeModal()">Fermer</button></div>`);
+}
+
+/* ---------- Fiche d'un moteur ---------- */
+function moFiche(id, act){
+  const m = id ? state.otd_moteurs.find(x=>x.id===id) : null;
+  if(id && !m){ showToast('Ce moteur a été supprimé'); return; }
+  moFicheCtx = m
+    ? {id:m.id, activite:m.activite, sn:m.sn, service:m.service||'', date_demande:m.date_demande||'', date_limite:m.date_limite||'', auteur:m.auteur||'', historique:moHisto(m), ajouts:[], retraits:[]}
+    : {id:null, activite:act||MO_ACTS[0].key, sn:'', service:'', date_demande:moAuj(), date_limite:'', auteur:ui.userName||'', historique:[], ajouts:[], retraits:[]};
+  moDessinerFiche();
+  if(!m){ const i = document.getElementById('mo-f-sn'); if(i) i.focus(); }
+}
+function moLireFiche(){
+  const f = moFicheCtx, v = x=>{ const e = document.getElementById(x); return e ? e.value : ''; };
+  if(!f || !document.getElementById('mo-f-sn')) return;
+  f.sn = v('mo-f-sn').trim(); f.activite = v('mo-f-act'); f.service = v('mo-f-service').trim();
+  f.date_demande = v('mo-f-demande'); f.date_limite = v('mo-f-limite');
+}
+function moDessinerFiche(){
+  const f = moFicheCtx, A = moDef(f.activite), h = moHisto(f), rel = moRelances(f), s = moStatut(f);
+  let n = 0;
+  const lignes = h.map(x=>{
+    const r = MO_RELANCES.includes(x.action);
+    if(r) n++;
+    return `<div class="mo-h"><span class="d">${fmtFR(x.date)}</span><span>${r?'Demande d’emballage, '+x.action.toLowerCase():escapeHtml(x.action)}</span>${r?`<span class="mo-st mo-r">Relance ${n}</span>`:''}<span class="p">${escapeHtml(x.auteur||'')}</span><button class="mo-edit" title="Retirer cette action" aria-label="Retirer cette action" onclick="moRetirer('${escAttr(x.id)}')">✕</button></div>`;
+  }).reverse().join('');
+  const services = [...new Set(state.otd_moteurs.map(m=>m.service).filter(Boolean))].sort();
+  moOuvrirModal(`<div class="modal-head" style="display:flex;align-items:center;gap:10px">${f.id?'Moteur '+escapeHtml(f.sn):'Nouveau moteur'} ${f.id?`<span class="mo-st ${s.c}">${s.t}</span>`:''}</div>
+    <div class="modal-body">
+      <div class="field-row-3">
+        <div class="field"><label for="mo-f-sn">SN moteur</label><input type="text" id="mo-f-sn" value="${escAttr(f.sn)}" autocomplete="off"></div>
+        <div class="field"><label for="mo-f-act">Activité</label><select id="mo-f-act" onchange="moLireFiche();moDessinerFiche()">${MO_ACTS.map(a=>`<option value="${a.key}" ${a.key===f.activite?'selected':''}>${a.nom}</option>`).join('')}</select></div>
+        <div class="field"><label for="mo-f-service">Service demandeur</label><input type="text" id="mo-f-service" list="mo-services" value="${escAttr(f.service)}"><datalist id="mo-services">${services.map(x=>`<option value="${escAttr(x)}">`).join('')}</datalist></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label for="mo-f-demande">Date de la demande</label><input type="date" id="mo-f-demande" value="${escAttr(f.date_demande)}"></div>
+        <div class="field"><label for="mo-f-limite">Date limite du service</label><input type="date" id="mo-f-limite" value="${escAttr(f.date_limite)}"></div>
+      </div>
+      ${A.client?`<div class="mo-rel ${rel.length?'ko':''}"><b>${rel.length}</b><div><strong>Relance${rel.length>1?'s':''} listing</strong><br><span style="color:var(--muted)">Premier coup : ${rel.length?'non':'oui'}</span></div><span style="flex:1"></span>
+        ${MO_RELANCES.map(x=>`<button class="btn small mo-edit" onclick="moAjouter('${x}')">＋ ${x}</button>`).join('')}</div>`:''}
+      <div class="field" style="margin-bottom:0"><label>Historique des actions</label></div>
+      ${lignes}<div class="mo-h"><span class="d">${f.date_demande?fmtFR(f.date_demande):''}</span><span>Demande reçue</span><span class="p">${escapeHtml(f.auteur)}</span></div>
+      <div class="field mo-aj mo-edit"><select id="mo-f-action" aria-label="Action à ajouter"><option value="">Choisir une action…</option>${A.actions.map(x=>`<option>${x}</option>`).join('')}</select>
+        <input type="date" id="mo-f-adate" aria-label="Date de l’action" value="${moAuj()}" max="${moAuj()}"><button class="btn" onclick="moAjouter()">＋ Ajouter</button></div>
+    </div>
+    <div class="modal-foot">${f.id?'<button class="btn small danger mo-edit" onclick="moSupprimer()">Supprimer</button>':''}<span style="flex:1"></span>
+      <button class="btn" onclick="moListe('${f.activite}',true)">${f.id||f.ajouts.length?'Annuler':'Retour'}</button><button class="btn primary mo-edit" id="mo-f-ok" onclick="moEnregistrer()">Enregistrer</button></div>`);
+}
+/* Renvoie false si l'action n'a pas pu être ajoutée */
+function moAjouter(action, silencieux){
+  moLireFiche();
+  const f = moFicheCtx;
+  const a = action || document.getElementById('mo-f-action').value;
+  const date = document.getElementById('mo-f-adate').value;
+  if(!a){ showToast('Choisis une action dans la liste'); return false; }
+  if(!date){ showToast('Indique la date de l’action'); return false; }
+  if(date>moAuj()){ showToast('La date de l’action ne peut pas être dans le futur'); return false; }
+  if(f.date_demande && date<f.date_demande){ showToast('L’action ne peut pas être avant la date de la demande'); return false; }
+  const x = {id:uid(), date, action:a, auteur:ui.userName||'', ts:new Date().toISOString()};
+  f.ajouts.push(x); f.historique.push(x);
+  if(!silencieux) moDessinerFiche();
+  return true;
+}
+function moRetirer(id){
+  moLireFiche();
+  const f = moFicheCtx;
+  f.historique = f.historique.filter(x=>x.id!==id);
+  f.ajouts = f.ajouts.filter(x=>x.id!==id);
+  f.retraits.push(id);
+  moDessinerFiche();
+}
+async function moEnregistrer(){
+  if(ui.lecture){ showToast('Mode consultation : lecture seule'); return; }
+  moLireFiche();
+  const f = moFicheCtx, b = currentBoard();
+  if(moErreur){ showToast('Passe d’abord le script SQL v17.18 dans Supabase, puis recharge la page'); return; }
+  if(!f.sn){ showToast('Indique le SN du moteur'); return; }
+  if(!f.date_demande){ showToast('Indique la date de la demande'); return; }
+  if(f.date_demande>moAuj()){ showToast('La date de la demande ne peut pas être dans le futur'); return; }
+  if(f.date_limite && f.date_limite<f.date_demande){ showToast('La date limite est avant la date de la demande'); return; }
+  if(f.historique.some(x=>x.date<f.date_demande)){ showToast('Une action de l’historique est avant la date de la demande'); return; }
+  /* action choisie mais pas ajoutée : on l'ajoute, sinon elle serait perdue */
+  if(document.getElementById('mo-f-action').value && !moAjouter(null, true)) return;
+  const double = state.otd_moteurs.find(m=>m.board_id===b.id && m.activite===f.activite && m.id!==f.id && !moFin(m) && String(m.sn).trim().toLowerCase()===f.sn.toLowerCase());
+  if(double && !confirm('Le moteur '+f.sn+' est déjà en cours dans cette activité. L’enregistrer quand même ?')) return;
+  const ok = document.getElementById('mo-f-ok'); if(ok) ok.disabled = true;
+  const A = moDef(f.activite);
+  const champs = {activite:f.activite, sn:f.sn, service:f.service, date_demande:f.date_demande, date_limite:f.date_limite||null};
+  if(f.id){
+    /* on repart de l'historique à jour : une action ajoutée par un collègue pendant ce temps est gardée */
+    const frais = state.otd_moteurs.find(m=>m.id===f.id);
+    if(!frais){ showToast('Ce moteur a été supprimé entre-temps'); moListe(f.activite, true); renderMain(); return; }
+    const base = moHisto(frais).filter(x=>!f.retraits.includes(x.id));
+    champs.historique = base.concat(f.ajouts.filter(x=>!base.some(y=>y.id===x.id)));
+    champs.date_fin = moFin({historique:champs.historique, date_demande:f.date_demande});
+    await dbUpdate('otd_moteurs', f.id, champs);
+    await logActivity('a mis à jour le moteur', f.sn, f.ajouts.map(x=>x.action).join(', ') || A.nom, b.id);
+  } else {
+    champs.historique = f.historique;
+    champs.date_fin = moFin(f);
+    await dbInsert('otd_moteurs', Object.assign({board_id:b.id, auteur:ui.userName||''}, champs));
+    await logActivity('a ajouté le moteur', f.sn, A.nom, b.id);
+  }
+  renderMain();
+  moListe(f.activite, true);
+  showToast('Moteur '+f.sn+' enregistré');
+}
+async function moSupprimer(){
+  if(ui.lecture) return;
+  const f = moFicheCtx;
+  if(!confirm('Supprimer le moteur '+f.sn+' et tout son historique ? L’encours et l’OTD seront recalculés sans lui.')) return;
+  await dbDelete('otd_moteurs', f.id);
+  await logActivity('a supprimé le moteur', f.sn, moDef(f.activite).nom, route.boardId);
+  renderMain();
+  moListe(f.activite, true);
+  showToast('Moteur supprimé');
+}
+
+/* ---------- Export Excel ---------- */
+function moLignesExcel(b, cols, lignes, fusions){
+  if(!moActif(b)) return;
+  MO_ACTS.forEach(A=>{
+    const liste = moDe(b.id, A.key), r = lignes.length, st = oxStyle(A.teinte, '#1f2a44', true);
+    lignes.push([{v:A.court+' (obj. '+MO_OBJ+' %)', t:'s', s:st}, {v:'Encours moteurs', t:'s', s:oxStyleLibelle({kind:'qte'})}]
+      .concat(cols.map(c=>oxQte(moEncoursCol(liste, c), c.type!=='jour'))));
+    lignes.push([{v:'', t:'s', s:st}, {v:'% OTD semaine', t:'s', s:oxStyleLibelle({kind:'pct'})}].concat(cols.map(c=>{
+      if(c.type==='jour') return {v:'', t:'s', s:oxStyle('#fafbfc', '#333333', false)};
+      const p = moPeriode(c); return oxPct(moOtd(liste, p[0], p[1]), MO_OBJ, true);
+    })));
+    fusions.push({s:{r, c:0}, e:{r:r+1, c:0}});
+  });
+}
+function moFeuille(X, b){
+  const E = ['Activité','SN moteur','Service','Demande','Date limite','Terminé le','Statut','Premier coup','Relances listing','Dernière action','Date dernière action'];
+  const L = [E.map(v=>({v, t:'s', s:oxStyle('#1f2a44', '#ffffff', true)}))];
+  const t = (v,g)=>({v:v==null?'':String(v), t:'s', s:oxStyle('#ffffff', '#333333', !!g, 'left')});
+  const d = v=> v ? {v:oxDateExcel(dateFromStr(v)), t:'n', z:'dd/mm/yyyy', s:oxStyle('#ffffff', '#333333')} : t('');
+  MO_ACTS.forEach(A=> moDe(b.id, A.key).sort((p,q)=>(p.date_demande||'')<(q.date_demande||'')?-1:1).forEach(m=>{
+    const s = moStatut(m), n = moRelances(m).length, der = moDerniere(m);
+    const col = {'mo-r':['#ffc7ce','#9c0006'], 'mo-g':['#e2efda','#375623'], 'mo-o':['#ffeb9c','#7f6000']}[s.c] || ['#ffffff','#333333'];
+    L.push([t(A.nom), t(m.sn, true), t(m.service), d(m.date_demande), d(m.date_limite), d(moFin(m)), {v:s.t, t:'s', s:oxStyle(col[0], col[1], true)},
+      t(A.client ? (n?'Non':'Oui') : ''), A.client ? oxQte(n, false) : t(''), t(der.action), d(der.date)]);
+  }));
+  const ws = X.utils.aoa_to_sheet([[]]);
+  L.forEach((l,r)=>l.forEach((c,k)=>{ ws[X.utils.encode_cell({r, c:k})] = Object.assign({}, c); }));
+  ws['!ref'] = X.utils.encode_range({s:{r:0,c:0}, e:{r:L.length-1, c:E.length-1}});
+  ws['!cols'] = [28,18,18,12,12,12,18,13,15,24,18].map(w=>({wch:w}));
+  ws['!autofilter'] = {ref:ws['!ref']};
+  return ws;
+}
+</script>
 <script>
 /* ============================================================
    DERNIER BLOC — logique d'entrée + voyant.
@@ -11042,7 +11379,7 @@ function tryUnlock(){
   appliquerPerso();
   appliquerIdentite();
   const st = document.getElementById('gate-status');
-  if(st){ st.textContent = '● Système prêt — v17.16'; st.classList.add('ready'); }
+  if(st){ st.textContent = '● Système prêt — v17.18'; st.classList.add('ready'); }
 })();
 </script>
 <script>
@@ -11360,6 +11697,8 @@ function otdFeuilleMois(X, b, acts, ym){
     if(L.length > 1) fusions.push({s:{r:debut, c:0}, e:{r:debut + L.length - 1, c:0}});
   });
 
+  moLignesExcel(b, cols, lignes, fusions);
+
   const ws = X.utils.aoa_to_sheet([[]]);
   lignes.forEach((ligne, r)=> ligne.forEach((cell, c)=>{ ws[X.utils.encode_cell({r, c})] = Object.assign({}, cell); }));
   ws['!ref'] = X.utils.encode_range({s:{r:0, c:0}, e:{r:lignes.length-1, c:nc-1}});
@@ -11430,6 +11769,7 @@ async function otdExporter(){
     const wb = X.utils.book_new();
     mois.forEach(ym=> X.utils.book_append_sheet(wb, otdFeuilleMois(X, b, acts, ym), oxLibMois(ym).slice(0, 31)));
     if(document.getElementById('ox-releves').checked) X.utils.book_append_sheet(wb, otdFeuilleReleves(X, b, acts, mois), 'Relevés');
+    if(moActif(b) && MO_ACTS.some(A=>moDe(b.id, A.key).length)) X.utils.book_append_sheet(wb, moFeuille(X, b), 'Moteurs');
     const periode = mois.length > 1 ? mois[0] + ' à ' + mois[mois.length-1] : mois[0];
     const nom = ((/otd/i.test(b.nom) ? '' : 'OTD ') + b.nom + ' ' + periode).replace(/[\\/:*?"<>|]+/g, '-');
     X.writeFile(wb, nom + '.xlsx');
